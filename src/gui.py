@@ -10,6 +10,7 @@ import numpy as np
 
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from matplotlib.figure import Figure
+from matplotlib.gridspec import GridSpec
 from matplotlib.animation import FuncAnimation
 
 from src.paths import (
@@ -140,10 +141,11 @@ class CamSimulatorApp:
         right = ttk.Frame(main)
         right.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
 
-        self.fig = Figure(figsize=(6, 8), dpi=100)
-        self.ax = self.fig.add_subplot(211)
-        self.ax_disp = self.fig.add_subplot(212)
-        self.fig.subplots_adjust(hspace=0.35)
+        self.fig = Figure(figsize=(7, 8), dpi=100)
+        gs = GridSpec(2, 2, width_ratios=[2, 1], height_ratios=[1, 1], hspace=0.35, wspace=0.3)
+        self.ax = self.fig.add_subplot(gs[0, 0])
+        self.ax_vert = self.fig.add_subplot(gs[0, 1])
+        self.ax_disp = self.fig.add_subplot(gs[1, :])
         self.canvas = FigureCanvasTkAgg(self.fig, master=right)
         self.canvas.get_tk_widget().pack(fill=tk.BOTH, expand=True)
         self.canvas.mpl_connect("button_press_event", self._on_plot_click)
@@ -338,6 +340,7 @@ class CamSimulatorApp:
 
     def _redraw(self) -> None:
         self.ax.clear()
+        self.ax_vert.clear()
         self.ax_disp.clear()
         if not hasattr(self, "_x_profile"):
             self.canvas.draw()
@@ -368,6 +371,19 @@ class CamSimulatorApp:
             self.ax.set_ylim(self._cam_lim)
         self.ax.legend(loc="upper right", fontsize=8)
         self.ax.grid(True, alpha=0.3)
+
+        # Right of cam: s(θ) follower displacement
+        if path is not None:
+            if hasattr(self, "_disp_ylim"):
+                self.ax_vert.set_ylim(self._disp_ylim)
+            self.ax_vert.set_xlim(-0.5, 0.5)
+            self.ax_vert.set_ylabel("s(θ)")
+            self.ax_vert.set_title("Follower s(θ)")
+            self.ax_vert.set_xticks([])
+            self.ax_vert.axvline(0, color="gray", linestyle="-", alpha=0.3, linewidth=4)
+            if hasattr(self, "_theta"):
+                s_current = path.displacement(np.array([self._theta]))[0]
+                self.ax_vert.plot(0, s_current, "ro", markersize=12)
 
         # Bottom: Displacement diagram s(θ) vs θ (vertical position over cam angle)
         if path is not None:
@@ -400,16 +416,8 @@ class CamSimulatorApp:
         self.ax_disp.grid(True, alpha=0.3)
         self.ax_disp.legend(loc="upper right", fontsize=8)
 
-        # Current position indicator on both plots
+        # Current position indicator (displacement diagram and vertical plot only, not cam)
         if hasattr(self, "_theta") and path is not None:
-            from src.animation import get_follower_position
-
-            fx, fy = get_follower_position(path, base_radius, self._theta)
-            self.ax.plot(fx, fy, "ro", markersize=8, label="Follower")
-            if self._show_trace.get() and self._trace_points:
-                tx, ty = zip(*self._trace_points)
-                self.ax.plot(tx, ty, "r-", alpha=0.5, linewidth=1)
-
             # Indicator on displacement diagram
             s_current = path.displacement(np.array([self._theta]))[0]
             self.ax_disp.plot(
@@ -441,9 +449,9 @@ class CamSimulatorApp:
         self.play_btn.config(text="Pause")
         self._anim_speed = self.speed_var.get()
         interval = int(50 / self._anim_speed)
-
         def animate(frame: int) -> None:
             self._theta = (frame * 0.05) % (2 * np.pi)
+            s_current = self._path.displacement(np.array([self._theta]))[0]
             if self._show_trace.get():
                 from src.animation import get_follower_position
 
@@ -471,10 +479,6 @@ class CamSimulatorApp:
             )
             self.ax.plot(x_rot, y_rot, "b-", linewidth=2)
             self.ax.fill(x_rot, y_rot, alpha=0.2)
-            self.ax.plot(fx, fy, "ro", markersize=8)
-            if self._show_trace.get() and self._trace_points:
-                tx, ty = zip(*self._trace_points)
-                self.ax.plot(tx, ty, "r-", alpha=0.5, linewidth=1)
             self.ax.set_aspect("equal")
             self.ax.axhline(0, color="gray", linestyle=":", alpha=0.5)
             self.ax.axvline(0, color="gray", linestyle=":", alpha=0.5)
@@ -484,6 +488,16 @@ class CamSimulatorApp:
             self.ax.set_xlim(self._cam_lim)
             self.ax.set_ylim(self._cam_lim)
             self.ax.grid(True, alpha=0.3)
+
+            # Vertical plot: s(θ) follower displacement
+            self.ax_vert.clear()
+            self.ax_vert.set_ylim(self._disp_ylim)
+            self.ax_vert.set_xlim(-0.5, 0.5)
+            self.ax_vert.set_ylabel("s(θ)")
+            self.ax_vert.set_title("Follower s(θ)")
+            self.ax_vert.set_xticks([])
+            self.ax_vert.axvline(0, color="gray", linestyle="-", alpha=0.3, linewidth=4)
+            self.ax_vert.plot(0, s_current, "ro", markersize=12)
 
             # Bottom: Displacement diagram with moving indicator
             self.ax_disp.clear()
