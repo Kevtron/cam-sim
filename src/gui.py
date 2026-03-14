@@ -1,0 +1,567 @@
+"""Main GUI for Cam Simulator."""
+
+from __future__ import annotations
+
+import tkinter as tk
+from tkinter import ttk, filedialog, messagebox
+from typing import Any
+
+import numpy as np
+
+from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+from matplotlib.figure import Figure
+from matplotlib.animation import FuncAnimation
+
+from src.paths import (
+    SinusoidPath,
+    CardioidPath,
+    CycloidalPath,
+    PolynomialPath,
+    CustomExpressionPath,
+    DrawnPath,
+    get_path_class,
+)
+from src.cam_profile import compute_profile
+from src.export import export_csv, export_dxf
+from src.animation import create_animation_frame_data
+
+
+def run_app() -> None:
+    """Launch the application."""
+    root = tk.Tk()
+    app = CamSimulatorApp(root)
+    root.mainloop()
+
+
+class CamSimulatorApp:
+    """Main application window."""
+
+    def __init__(self, root: tk.Tk) -> None:
+        self.root = root
+        self.root.title("Cam Simulator")
+        self.root.minsize(800, 600)
+
+        self._anim: FuncAnimation | None = None
+        self._anim_running = False
+        self._anim_speed = 1.0
+        self._theta = 0.0
+        self._trace_points: list[tuple[float, float]] = []
+        self._show_trace = tk.BooleanVar(value=False)
+        self._drawn_points: list[tuple[float, float]] = []  # (theta_rad, s)
+
+        self._build_ui()
+
+    def _build_ui(self) -> None:
+        main = ttk.Frame(self.root, padding=5)
+        main.pack(fill=tk.BOTH, expand=True)
+
+        # Left panel: controls
+        left = ttk.Frame(main)
+        left.pack(side=tk.LEFT, fill=tk.Y)
+
+        ttk.Label(left, text="Path Type").pack(anchor=tk.W)
+        self.path_var = tk.StringVar(value="sinusoid")
+        path_combo = ttk.Combobox(
+            left,
+            textvariable=self.path_var,
+            values=["sinusoid", "cardioid", "cycloidal", "polynomial", "custom", "drawn"],
+            state="readonly",
+            width=14,
+        )
+        path_combo.pack(fill=tk.X, pady=(0, 8))
+        path_combo.bind("<<ComboboxSelected>>", self._on_path_change)
+
+        self.params_frame = ttk.LabelFrame(left, text="Parameters")
+        self.params_frame.pack(fill=tk.X, pady=4)
+
+        ttk.Label(left, text="Base Radius").pack(anchor=tk.W)
+        self.base_radius_var = tk.StringVar(value="10")
+        ttk.Entry(left, textvariable=self.base_radius_var, width=12).pack(
+            fill=tk.X, pady=(0, 8)
+        )
+        self.base_radius_var.trace_add("write", lambda *a: self._update_plot())
+
+        ttk.Label(left, text="Follower Type").pack(anchor=tk.W)
+        self.follower_var = tk.StringVar(value="knife_edge")
+        ttk.Radiobutton(
+            left, text="Knife-edge", variable=self.follower_var, value="knife_edge"
+        ).pack(anchor=tk.W)
+        ttk.Radiobutton(
+            left, text="Roller", variable=self.follower_var, value="roller"
+        ).pack(anchor=tk.W)
+        self.follower_var.trace_add("write", lambda *a: self._on_follower_change())
+
+        ttk.Label(left, text="Roller Radius").pack(anchor=tk.W)
+        self.roller_radius_var = tk.StringVar(value="1")
+        self.roller_entry = ttk.Entry(left, textvariable=self.roller_radius_var, width=12)
+        self.roller_entry.pack(fill=tk.X, pady=(0, 8))
+        self.roller_entry.config(state=tk.DISABLED)
+        self.roller_radius_var.trace_add("write", lambda *a: self._update_plot())
+
+        # Animation
+        anim_frame = ttk.LabelFrame(left, text="Animation")
+        anim_frame.pack(fill=tk.X, pady=8)
+        btn_frame = ttk.Frame(anim_frame)
+        btn_frame.pack(fill=tk.X)
+        self.play_btn = ttk.Button(btn_frame, text="Play", command=self._toggle_animation)
+        self.play_btn.pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Button(anim_frame, text="Reset", command=self._reset_animation).pack(
+            fill=tk.X, pady=2
+        )
+        ttk.Checkbutton(
+            anim_frame, text="Show trace", variable=self._show_trace
+        ).pack(anchor=tk.W)
+        self._show_trace.trace_add("write", lambda *a: self._update_plot())
+        ttk.Label(anim_frame, text="Speed").pack(anchor=tk.W)
+        self.speed_var = tk.DoubleVar(value=1.0)
+        ttk.Scale(
+            anim_frame,
+            from_=0.2,
+            to=3.0,
+            variable=self.speed_var,
+            orient=tk.HORIZONTAL,
+            command=lambda v: setattr(self, "_anim_speed", float(v)),
+        ).pack(fill=tk.X)
+
+        # Export
+        export_frame = ttk.LabelFrame(left, text="Export")
+        export_frame.pack(fill=tk.X, pady=8)
+        self.export_format_var = tk.StringVar(value="CSV")
+        ttk.Combobox(
+            export_frame,
+            textvariable=self.export_format_var,
+            values=["CSV", "DXF"],
+            state="readonly",
+            width=8,
+        ).pack(fill=tk.X, pady=2)
+        ttk.Button(export_frame, text="Save...", command=self._export).pack(fill=tk.X)
+
+        # Right panel: plots
+        right = ttk.Frame(main)
+        right.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+
+        self.fig = Figure(figsize=(6, 8), dpi=100)
+        self.ax = self.fig.add_subplot(211)
+        self.ax_disp = self.fig.add_subplot(212)
+        self.fig.subplots_adjust(hspace=0.35)
+        self.canvas = FigureCanvasTkAgg(self.fig, master=right)
+        self.canvas.get_tk_widget().pack(fill=tk.BOTH, expand=True)
+        self.canvas.mpl_connect("button_press_event", self._on_plot_click)
+
+        self._build_path_params()
+        self._on_path_change(None)
+        self._update_plot()
+
+    def _build_path_params(self) -> None:
+        """Build parameter widgets for each path type."""
+        for w in self.params_frame.winfo_children():
+            w.destroy()
+
+        path_type = self.path_var.get()
+        if path_type == "sinusoid":
+            ttk.Label(self.params_frame, text="Amplitude").pack(anchor=tk.W)
+            v = tk.StringVar(value="5")
+            v.trace_add("write", lambda *a: self._update_plot())
+            ttk.Entry(self.params_frame, textvariable=v, width=10).pack(fill=tk.X)
+            self._params = {"amplitude": v}
+            ttk.Label(self.params_frame, text="Offset").pack(anchor=tk.W)
+            v2 = tk.StringVar(value="0")
+            v2.trace_add("write", lambda *a: self._update_plot())
+            ttk.Entry(self.params_frame, textvariable=v2, width=10).pack(fill=tk.X)
+            self._params["offset"] = v2
+            ttk.Label(self.params_frame, text="Cycles").pack(anchor=tk.W)
+            v3 = tk.StringVar(value="1")
+            v3.trace_add("write", lambda *a: self._update_plot())
+            ttk.Entry(self.params_frame, textvariable=v3, width=10).pack(fill=tk.X)
+            self._params["cycles"] = v3
+        elif path_type == "cardioid":
+            ttk.Label(self.params_frame, text="Scale").pack(anchor=tk.W)
+            v = tk.StringVar(value="5")
+            v.trace_add("write", lambda *a: self._update_plot())
+            ttk.Entry(self.params_frame, textvariable=v, width=10).pack(fill=tk.X)
+            self._params = {"scale": v}
+        elif path_type == "cycloidal":
+            ttk.Label(self.params_frame, text="Rise Height").pack(anchor=tk.W)
+            v = tk.StringVar(value="10")
+            v.trace_add("write", lambda *a: self._update_plot())
+            ttk.Entry(self.params_frame, textvariable=v, width=10).pack(fill=tk.X)
+            self._params = {"rise_height": v}
+            ttk.Label(self.params_frame, text="Rise Angle (deg)").pack(anchor=tk.W)
+            v2 = tk.StringVar(value="90")
+            v2.trace_add("write", lambda *a: self._update_plot())
+            ttk.Entry(self.params_frame, textvariable=v2, width=10).pack(fill=tk.X)
+            self._params["rise_angle"] = v2
+            ttk.Label(self.params_frame, text="Return Angle (deg)").pack(anchor=tk.W)
+            v3 = tk.StringVar(value="90")
+            v3.trace_add("write", lambda *a: self._update_plot())
+            ttk.Entry(self.params_frame, textvariable=v3, width=10).pack(fill=tk.X)
+            self._params["return_angle"] = v3
+        elif path_type == "polynomial":
+            ttk.Label(self.params_frame, text="Coeffs (a0,a1,a2,...)").pack(anchor=tk.W)
+            v = tk.StringVar(value="0, 1")
+            v.trace_add("write", lambda *a: self._update_plot())
+            ttk.Entry(self.params_frame, textvariable=v, width=16).pack(fill=tk.X)
+            self._params = {"coefficients": v}
+        elif path_type == "drawn":
+            ttk.Label(
+                self.params_frame,
+                text="Click on the displacement plot below to add points.",
+                wraplength=180,
+            ).pack(anchor=tk.W)
+            ttk.Button(
+                self.params_frame, text="Clear drawn path", command=self._clear_drawn
+            ).pack(fill=tk.X, pady=4)
+            self._params = {}
+        else:  # custom
+            ttk.Label(self.params_frame, text="Expression (use theta)").pack(anchor=tk.W)
+            v = tk.StringVar(value="5*(1+cos(theta))")
+            v.trace_add("write", lambda *a: self._update_plot())
+            ttk.Entry(self.params_frame, textvariable=v, width=16).pack(fill=tk.X)
+            self._params = {"expr": v}
+
+    def _on_path_change(self, event: Any) -> None:
+        self._build_path_params()
+        self._update_plot()
+
+    def _clear_drawn(self) -> None:
+        self._drawn_points.clear()
+        self._update_plot()
+
+    def _on_plot_click(self, event: Any) -> None:
+        """Handle click on displacement plot to add drawn path points."""
+        if self.path_var.get() != "drawn":
+            return
+        if event.inaxes != self.ax_disp:
+            return
+        if event.xdata is None or event.ydata is None:
+            return
+        theta_deg = np.clip(event.xdata, 0, 360)
+        theta_rad = np.radians(theta_deg)
+        s = event.ydata
+        self._drawn_points.append((float(theta_rad), float(s)))
+        self._update_plot()
+
+    def _on_follower_change(self) -> None:
+        if self.follower_var.get() == "roller":
+            self.roller_entry.config(state=tk.NORMAL)
+        else:
+            self.roller_entry.config(state=tk.DISABLED)
+        self._update_plot()
+
+    def _get_path(self):
+        """Build current path from UI state."""
+        path_type = self.path_var.get()
+        try:
+            if path_type == "sinusoid":
+                return SinusoidPath(
+                    amplitude=float(self._params["amplitude"].get()),
+                    offset=float(self._params["offset"].get()),
+                    cycles=int(self._params["cycles"].get()),
+                )
+            elif path_type == "cardioid":
+                return CardioidPath(scale=float(self._params["scale"].get()))
+            elif path_type == "cycloidal":
+                return CycloidalPath(
+                    rise_height=float(self._params["rise_height"].get()),
+                    rise_angle=np.radians(float(self._params["rise_angle"].get())),
+                    return_angle=np.radians(float(self._params["return_angle"].get())),
+                )
+            elif path_type == "polynomial":
+                coef_str = self._params["coefficients"].get()
+                coefs = tuple(float(x.strip()) for x in coef_str.split(",") if x.strip())
+                return PolynomialPath(coefficients=coefs or (0, 1))
+            elif path_type == "drawn":
+                if len(self._drawn_points) < 2:
+                    return None
+                return DrawnPath(self._drawn_points.copy())
+            else:
+                return CustomExpressionPath(self._params["expr"].get())
+        except (ValueError, KeyError, ImportError):
+            return None
+
+    def _get_base_radius(self) -> float:
+        try:
+            return float(self.base_radius_var.get())
+        except ValueError:
+            return 10.0
+
+    def _get_roller_radius(self) -> float:
+        try:
+            return float(self.roller_radius_var.get())
+        except ValueError:
+            return 1.0
+
+    def _update_plot(self) -> None:
+        path = self._get_path()
+        base_radius = self._get_base_radius()
+
+        if self.path_var.get() == "drawn" and len(self._drawn_points) < 2:
+            # Show displacement plot for drawing, placeholder cam
+            self._path = None
+            self._base_radius = base_radius
+            if self._drawn_points:
+                s_vals = [p[1] for p in self._drawn_points]
+                s_min, s_max = min(s_vals), max(s_vals)
+                s_margin = max((s_max - s_min) * 0.2, 1.0) if s_max != s_min else 2.0
+                self._disp_ylim = (s_min - s_margin, s_max + s_margin)
+            else:
+                self._disp_ylim = (0, 20)
+            self._cam_lim = (-base_radius * 2, base_radius * 2)
+            self._x_profile = base_radius * np.cos(np.linspace(0, 2 * np.pi, 100))
+            self._y_profile = base_radius * np.sin(np.linspace(0, 2 * np.pi, 100))
+            self._redraw()
+            return
+
+        if path is None:
+            return
+        try:
+            follower = self.follower_var.get()
+            roller_r = self._get_roller_radius() if follower == "roller" else 0.0
+            x, y = compute_profile(
+                path, base_radius, follower_type=follower, roller_radius=roller_r
+            )
+        except Exception:
+            return
+        self._x_profile = x
+        self._y_profile = y
+        self._path = path
+        self._base_radius = base_radius
+        # Fixed axis limits (cam profile bounds, displacement range)
+        max_r = np.max(np.sqrt(x**2 + y**2)) * 1.1
+        self._cam_lim = (-max_r, max_r)
+        theta_plot = np.linspace(0, 2 * np.pi, 360)
+        s_plot = path.displacement(theta_plot)
+        s_min, s_max = np.min(s_plot), np.max(s_plot)
+        s_margin = max((s_max - s_min) * 0.1, 0.1) if s_max != s_min else 0.5
+        self._disp_ylim = (s_min - s_margin, s_max + s_margin)
+        self._redraw()
+
+    def _redraw(self) -> None:
+        self.ax.clear()
+        self.ax_disp.clear()
+        if not hasattr(self, "_x_profile"):
+            self.canvas.draw()
+            return
+        x, y = self._x_profile, self._y_profile
+        base_radius = self._base_radius
+        path = self._path
+
+        # Top: Cam profile (x, y)
+        theta_c = np.linspace(0, 2 * np.pi, 100)
+        self.ax.plot(
+            base_radius * np.cos(theta_c),
+            base_radius * np.sin(theta_c),
+            "k--",
+            alpha=0.5,
+            label="Base circle",
+        )
+        self.ax.plot(x, y, "b-", linewidth=2, label="Cam profile")
+        self.ax.fill(x, y, alpha=0.2)
+        self.ax.set_aspect("equal")
+        self.ax.axhline(0, color="gray", linestyle=":", alpha=0.5)
+        self.ax.axvline(0, color="gray", linestyle=":", alpha=0.5)
+        self.ax.set_xlabel("x")
+        self.ax.set_ylabel("y")
+        self.ax.set_title("Cam Profile")
+        if hasattr(self, "_cam_lim"):
+            self.ax.set_xlim(self._cam_lim)
+            self.ax.set_ylim(self._cam_lim)
+        self.ax.legend(loc="upper right", fontsize=8)
+        self.ax.grid(True, alpha=0.3)
+
+        # Bottom: Displacement diagram s(θ) vs θ (vertical position over cam angle)
+        if path is not None:
+            theta_plot = np.linspace(0, 2 * np.pi, 360)
+            s_plot = path.displacement(theta_plot)
+            self.ax_disp.plot(
+                np.degrees(theta_plot),
+                s_plot,
+                "b-",
+                linewidth=2,
+                label="Displacement s(θ)",
+            )
+        # Show drawn points when in drawn mode
+        if self.path_var.get() == "drawn" and self._drawn_points:
+            td = np.degrees([p[0] for p in self._drawn_points])
+            sd = [p[1] for p in self._drawn_points]
+            self.ax_disp.plot(td, sd, "go", markersize=6, label="Drawn points")
+            if len(self._drawn_points) < 2:
+                self.ax_disp.text(
+                    0.5, 0.5, "Add at least 2 points by clicking",
+                    transform=self.ax_disp.transAxes,
+                    ha="center", va="center", fontsize=10,
+                )
+        self.ax_disp.set_xlabel("Cam angle θ (degrees)")
+        self.ax_disp.set_ylabel("Follower displacement s(θ)")
+        self.ax_disp.set_title("Vertical Position vs Cam Angle")
+        self.ax_disp.set_xlim(0, 360)
+        if hasattr(self, "_disp_ylim"):
+            self.ax_disp.set_ylim(self._disp_ylim)
+        self.ax_disp.grid(True, alpha=0.3)
+        self.ax_disp.legend(loc="upper right", fontsize=8)
+
+        # Current position indicator on both plots
+        if hasattr(self, "_theta") and path is not None:
+            from src.animation import get_follower_position
+
+            fx, fy = get_follower_position(path, base_radius, self._theta)
+            self.ax.plot(fx, fy, "ro", markersize=8, label="Follower")
+            if self._show_trace.get() and self._trace_points:
+                tx, ty = zip(*self._trace_points)
+                self.ax.plot(tx, ty, "r-", alpha=0.5, linewidth=1)
+
+            # Indicator on displacement diagram
+            s_current = path.displacement(np.array([self._theta]))[0]
+            self.ax_disp.plot(
+                np.degrees(self._theta),
+                s_current,
+                "ro",
+                markersize=8,
+                label="Current",
+            )
+            self.ax_disp.axvline(
+                np.degrees(self._theta),
+                color="r",
+                linestyle=":",
+                alpha=0.5,
+            )
+
+        self.canvas.draw()
+
+    def _toggle_animation(self) -> None:
+        if self._anim_running:
+            self._stop_animation()
+        else:
+            self._start_animation()
+
+    def _start_animation(self) -> None:
+        if not hasattr(self, "_path"):
+            return
+        self._anim_running = True
+        self.play_btn.config(text="Pause")
+        self._anim_speed = self.speed_var.get()
+        interval = int(50 / self._anim_speed)
+
+        def animate(frame: int) -> None:
+            self._theta = (frame * 0.05) % (2 * np.pi)
+            if self._show_trace.get():
+                from src.animation import get_follower_position
+
+                fx, fy = get_follower_position(
+                    self._path, self._base_radius, self._theta
+                )
+                self._trace_points.append((fx, fy))
+                if len(self._trace_points) > 200:
+                    self._trace_points.pop(0)
+            x_rot, y_rot, fx, fy = create_animation_frame_data(
+                self._path,
+                self._base_radius,
+                self._x_profile,
+                self._y_profile,
+                self._theta,
+            )
+            # Top: Cam profile
+            self.ax.clear()
+            theta_c = np.linspace(0, 2 * np.pi, 100)
+            self.ax.plot(
+                self._base_radius * np.cos(theta_c),
+                self._base_radius * np.sin(theta_c),
+                "k--",
+                alpha=0.5,
+            )
+            self.ax.plot(x_rot, y_rot, "b-", linewidth=2)
+            self.ax.fill(x_rot, y_rot, alpha=0.2)
+            self.ax.plot(fx, fy, "ro", markersize=8)
+            if self._show_trace.get() and self._trace_points:
+                tx, ty = zip(*self._trace_points)
+                self.ax.plot(tx, ty, "r-", alpha=0.5, linewidth=1)
+            self.ax.set_aspect("equal")
+            self.ax.axhline(0, color="gray", linestyle=":", alpha=0.5)
+            self.ax.axvline(0, color="gray", linestyle=":", alpha=0.5)
+            self.ax.set_xlabel("x")
+            self.ax.set_ylabel("y")
+            self.ax.set_title("Cam Profile")
+            self.ax.set_xlim(self._cam_lim)
+            self.ax.set_ylim(self._cam_lim)
+            self.ax.grid(True, alpha=0.3)
+
+            # Bottom: Displacement diagram with moving indicator
+            self.ax_disp.clear()
+            theta_plot = np.linspace(0, 2 * np.pi, 360)
+            s_plot = self._path.displacement(theta_plot)
+            self.ax_disp.plot(
+                np.degrees(theta_plot),
+                s_plot,
+                "b-",
+                linewidth=2,
+                label="Displacement s(θ)",
+            )
+            s_current = self._path.displacement(np.array([self._theta]))[0]
+            self.ax_disp.plot(
+                np.degrees(self._theta),
+                s_current,
+                "ro",
+                markersize=8,
+                label="Current",
+            )
+            self.ax_disp.axvline(
+                np.degrees(self._theta),
+                color="r",
+                linestyle=":",
+                alpha=0.5,
+            )
+            self.ax_disp.set_xlabel("Cam angle θ (degrees)")
+            self.ax_disp.set_ylabel("Follower displacement s(θ)")
+            self.ax_disp.set_title("Vertical Position vs Cam Angle")
+            self.ax_disp.set_xlim(0, 360)
+            self.ax_disp.set_ylim(self._disp_ylim)
+            self.ax_disp.grid(True, alpha=0.3)
+
+        self._anim = FuncAnimation(
+            self.fig, animate, interval=interval, cache_frame_data=False
+        )
+        self.canvas.draw()
+
+    def _stop_animation(self) -> None:
+        self._anim_running = False
+        self.play_btn.config(text="Play")
+        if self._anim is not None:
+            self._anim.pause()
+            self._anim = None
+        self._redraw()
+
+    def _reset_animation(self) -> None:
+        self._theta = 0.0
+        self._trace_points.clear()
+        if self._anim_running:
+            self._stop_animation()
+        self._redraw()
+
+    def _export(self) -> None:
+        if not hasattr(self, "_x_profile"):
+            messagebox.showwarning("Export", "No profile to export.")
+            return
+        fmt = self.export_format_var.get()
+        if fmt == "CSV":
+            path = filedialog.asksaveasfilename(
+                defaultextension=".csv",
+                filetypes=[("CSV files", "*.csv"), ("All files", "*.*")],
+            )
+            if path:
+                try:
+                    export_csv(self._x_profile, self._y_profile, path)
+                    messagebox.showinfo("Export", f"Saved to {path}")
+                except Exception as e:
+                    messagebox.showerror("Export Error", str(e))
+        else:
+            path = filedialog.asksaveasfilename(
+                defaultextension=".dxf",
+                filetypes=[("DXF files", "*.dxf"), ("All files", "*.*")],
+            )
+            if path:
+                try:
+                    base = self._base_radius if hasattr(self, "_base_radius") else None
+                    export_dxf(self._x_profile, self._y_profile, path, base_radius=base)
+                    messagebox.showinfo("Export", f"Saved to {path}")
+                except Exception as e:
+                    messagebox.showerror("Export Error", str(e))
