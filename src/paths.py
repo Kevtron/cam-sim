@@ -211,3 +211,34 @@ def get_path_class(name: str) -> type:
     if name.lower() not in mapping:
         raise ValueError(f"Unknown path type: {name}")
     return mapping[name.lower()]
+
+
+def path_from_params(path_type: str, params: dict) -> "Path":
+    """Build a Path instance from serialized params (for deserialization)."""
+    pt = path_type.lower()
+    if pt == "sinusoid":
+        return SinusoidPath(
+            amplitude=params.get("amplitude", 1.0),
+            offset=params.get("offset", 0.0),
+            cycles=int(params.get("cycles", 1)),
+        )
+    elif pt == "cardioid":
+        return CardioidPath(scale=params.get("scale", 1.0))
+    elif pt == "cycloidal":
+        return CycloidalPath(
+            rise_height=params.get("rise_height", 1.0),
+            rise_angle=np.radians(params.get("rise_angle", 90)),
+            return_angle=np.radians(params.get("return_angle", 90)),
+        )
+    elif pt == "polynomial":
+        coefs = params.get("coefficients", [0, 1])
+        if isinstance(coefs, list):
+            coefs = tuple(coefs)
+        return PolynomialPath(coefficients=coefs)
+    elif pt == "custom":
+        return CustomExpressionPath(params.get("expr", "0"))
+    elif pt == "drawn":
+        points = params.get("points", [(0, 0), (2 * np.pi, 0)])
+        return DrawnPath([(float(p[0]), float(p[1])) for p in points])
+    else:
+        raise ValueError(f"Unknown path type: {path_type}")
