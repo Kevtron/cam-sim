@@ -153,7 +153,8 @@ class OverviewView(ttk.Frame):
             ax.axvline(0, color="gray", linestyle="-", alpha=0.3, linewidth=4)
 
             if hasattr(self, "_theta"):
-                s_current = path.displacement(np.array([self._theta]))[0]
+                eff_theta = self._theta + data["spec"].initial_angle
+                s_current = path.displacement(np.array([eff_theta]))[0]
                 ax.plot(0, s_current, "ro", markersize=10)
 
         self.fig.tight_layout()
@@ -192,7 +193,8 @@ class OverviewView(ttk.Frame):
                 ax.set_title(data["spec"].name, fontsize=10)
                 ax.set_xticks([])
                 ax.axvline(0, color="gray", linestyle="-", alpha=0.3, linewidth=4)
-                s_current = path.displacement(np.array([self._theta]))[0]
+                eff_theta = self._theta + data["spec"].initial_angle
+                s_current = path.displacement(np.array([eff_theta]))[0]
                 ax.plot(0, s_current, "ro", markersize=10)
             self.canvas.draw()
 

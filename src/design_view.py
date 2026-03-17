@@ -83,6 +83,11 @@ class DesignView(ttk.Frame):
         ttk.Entry(left, textvariable=self.base_radius_var, width=12).pack(fill=tk.X, pady=(0, 8))
         self.base_radius_var.trace_add("write", lambda *a: self._update_plot())
 
+        ttk.Label(left, text="Initial Angle (deg)").pack(anchor=tk.W)
+        self.initial_angle_var = tk.StringVar(value="0")
+        ttk.Entry(left, textvariable=self.initial_angle_var, width=12).pack(fill=tk.X, pady=(0, 8))
+        self.initial_angle_var.trace_add("write", lambda *a: self._update_plot())
+
         ttk.Label(left, text="Follower Type").pack(anchor=tk.W)
         self.follower_var = tk.StringVar(value="knife_edge")
         ttk.Radiobutton(left, text="Knife-edge", variable=self.follower_var, value="knife_edge").pack(anchor=tk.W)
@@ -135,6 +140,7 @@ class DesignView(ttk.Frame):
         self.name_var.set(spec.name)
         self.path_var.set(spec.path_type)
         self.base_radius_var.set(str(spec.base_radius))
+        self.initial_angle_var.set(str(round(np.degrees(spec.initial_angle), 1)))
         self.follower_var.set(spec.follower_type)
         self.roller_radius_var.set(str(spec.roller_radius))
         if spec.follower_type == "roller":
@@ -313,6 +319,7 @@ class DesignView(ttk.Frame):
             base_radius=float(self.base_radius_var.get()),
             follower_type=self.follower_var.get(),
             roller_radius=float(self.roller_radius_var.get()),
+            initial_angle=np.radians(float(self.initial_angle_var.get() or 0)),
         )
         self.on_save(spec)
 
@@ -327,6 +334,12 @@ class DesignView(ttk.Frame):
             return float(self.roller_radius_var.get())
         except ValueError:
             return 1.0
+
+    def _get_initial_angle(self) -> float:
+        try:
+            return np.radians(float(self.initial_angle_var.get() or 0))
+        except ValueError:
+            return 0.0
 
     def _update_plot(self) -> None:
         path = self._get_path()
@@ -404,7 +417,8 @@ class DesignView(ttk.Frame):
             self.ax_vert.set_xticks([])
             self.ax_vert.axvline(0, color="gray", linestyle="-", alpha=0.3, linewidth=4)
             if hasattr(self, "_theta"):
-                s_current = path.displacement(np.array([self._theta]))[0]
+                eff_theta = self._theta + self._get_initial_angle()
+                s_current = path.displacement(np.array([eff_theta]))[0]
                 self.ax_vert.plot(0, s_current, "ro", markersize=12)
 
         if path is not None:
@@ -426,7 +440,8 @@ class DesignView(ttk.Frame):
         self.ax_disp.grid(True, alpha=0.3)
 
         if hasattr(self, "_theta") and path is not None:
-            s_current = path.displacement(np.array([self._theta]))[0]
+            eff_theta = self._theta + self._get_initial_angle()
+            s_current = path.displacement(np.array([eff_theta]))[0]
             self.ax_disp.plot(np.degrees(self._theta), s_current, "ro", markersize=8)
             self.ax_disp.axvline(np.degrees(self._theta), color="r", linestyle=":", alpha=0.5)
 
@@ -447,9 +462,11 @@ class DesignView(ttk.Frame):
 
         def animate(frame: int) -> None:
             self._theta = (frame * 0.05) % (2 * np.pi)
-            s_current = self._path.displacement(np.array([self._theta]))[0]
+            eff_theta = self._theta + self._get_initial_angle()
+            s_current = self._path.displacement(np.array([eff_theta]))[0]
             x_rot, y_rot, fx, fy = create_animation_frame_data(
-                self._path, self._base_radius, self._x_profile, self._y_profile, self._theta
+                self._path, self._base_radius, self._x_profile, self._y_profile, self._theta,
+                displacement_theta=eff_theta,
             )
             self.ax.clear()
             theta_c = np.linspace(0, 2 * np.pi, 100)
