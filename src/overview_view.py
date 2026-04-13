@@ -90,7 +90,7 @@ class OverviewView(ttk.Frame):
         ttk.Button(anim_frame, text="Reset", command=self._reset_animation).pack(fill=tk.X, pady=2)
         ttk.Label(anim_frame, text="Speed").pack(anchor=tk.W)
         self.speed_var = tk.DoubleVar(value=1.0)
-        ttk.Scale(anim_frame, from_=0.2, to=3.0, variable=self.speed_var, orient=tk.HORIZONTAL).pack(fill=tk.X)
+        ttk.Scale(anim_frame, from_=0.2, to=5.0, variable=self.speed_var, orient=tk.HORIZONTAL).pack(fill=tk.X)
 
         right = ttk.Frame(main)
         right.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
@@ -171,7 +171,7 @@ class OverviewView(ttk.Frame):
             return
         self._anim_running = True
         self.play_btn.config(text="Pause")
-        interval = int(50 / self.speed_var.get())
+        interval = max(8, int(50 / self.speed_var.get()))
 
         def animate(frame: int) -> None:
             self._theta = (frame * 0.05) % (2 * np.pi)

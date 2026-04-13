@@ -8,11 +8,6 @@ from typing import Callable, Protocol
 import numpy as np
 
 try:
-    import numexpr as ne
-except ImportError:
-    ne = None
-
-try:
     from scipy.interpolate import CubicSpline
 except ImportError:
     CubicSpline = None
@@ -133,25 +128,6 @@ class PolynomialPath:
         return out
 
 
-class CustomExpressionPath:
-    """Custom expression path using numexpr (safe evaluation)."""
-
-    def __init__(self, expr: str):
-        if ne is None:
-            raise ImportError("numexpr is required for CustomExpressionPath")
-        self.expr = expr.strip()
-        if not self.expr:
-            self.expr = "0"
-
-    def displacement(self, theta: np.ndarray) -> np.ndarray:
-        if ne is None:
-            raise ImportError("numexpr is required for CustomExpressionPath")
-        try:
-            return ne.evaluate(self.expr, local_dict={"theta": theta})
-        except Exception as e:
-            raise ValueError(f"Invalid expression '{self.expr}': {e}") from e
-
-
 class DrawnPath:
     """Displacement path from user-drawn points, interpolated with cubic spline."""
 
@@ -205,7 +181,6 @@ def get_path_class(name: str) -> type:
         "cardioid": CardioidPath,
         "cycloidal": CycloidalPath,
         "polynomial": PolynomialPath,
-        "custom": CustomExpressionPath,
         "drawn": DrawnPath,
     }
     if name.lower() not in mapping:
@@ -235,8 +210,6 @@ def path_from_params(path_type: str, params: dict) -> "Path":
         if isinstance(coefs, list):
             coefs = tuple(coefs)
         return PolynomialPath(coefficients=coefs)
-    elif pt == "custom":
-        return CustomExpressionPath(params.get("expr", "0"))
     elif pt == "drawn":
         points = params.get("points", [(0, 0), (2 * np.pi, 0)])
         return DrawnPath([(float(p[0]), float(p[1])) for p in points])

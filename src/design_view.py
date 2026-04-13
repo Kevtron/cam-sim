@@ -18,7 +18,6 @@ from src.paths import (
     CardioidPath,
     CycloidalPath,
     PolynomialPath,
-    CustomExpressionPath,
     DrawnPath,
 )
 from src.cam_profile import compute_profile
@@ -47,6 +46,9 @@ class DesignView(ttk.Frame):
         self._anim_running = False
         self._theta = 0.0
         self._drawn_points: list[tuple[float, float]] = []
+        self._drawing = False
+        self._draw_decimate_theta = 0.02  # rad, ~1.1 deg
+        self._draw_decimate_s = 0.1
 
         self._build_ui()
         if edit_spec:
@@ -68,7 +70,7 @@ class DesignView(ttk.Frame):
         path_combo = ttk.Combobox(
             left,
             textvariable=self.path_var,
-            values=["sinusoid", "cardioid", "cycloidal", "polynomial", "custom", "drawn"],
+            values=["sinusoid", "cardioid", "cycloidal", "polynomial", "drawn"],
             state="readonly",
             width=14,
         )
@@ -110,7 +112,7 @@ class DesignView(ttk.Frame):
         ttk.Button(anim_frame, text="Reset", command=self._reset_animation).pack(fill=tk.X, pady=2)
         ttk.Label(anim_frame, text="Speed").pack(anchor=tk.W)
         self.speed_var = tk.DoubleVar(value=1.0)
-        ttk.Scale(anim_frame, from_=0.2, to=3.0, variable=self.speed_var, orient=tk.HORIZONTAL).pack(fill=tk.X)
+        ttk.Scale(anim_frame, from_=0.2, to=5.0, variable=self.speed_var, orient=tk.HORIZONTAL).pack(fill=tk.X)
 
         action_frame = ttk.LabelFrame(left, text="Actions")
         action_frame.pack(fill=tk.X, pady=8)
@@ -127,7 +129,9 @@ class DesignView(ttk.Frame):
         self.ax_disp = self.fig.add_subplot(gs[1, :])
         self.canvas = FigureCanvasTkAgg(self.fig, master=right)
         self.canvas.get_tk_widget().pack(fill=tk.BOTH, expand=True)
-        self.canvas.mpl_connect("button_press_event", self._on_plot_click)
+        self.canvas.mpl_connect("button_press_event", self._on_plot_press)
+        self.canvas.mpl_connect("motion_notify_event", self._on_plot_motion)
+        self.canvas.mpl_connect("button_release_event", self._on_plot_release)
 
         self._build_path_params()
         self._on_path_change(None)
@@ -160,10 +164,10 @@ class DesignView(ttk.Frame):
         elif spec.path_type == "polynomial":
             coefs = params.get("coefficients", [0, 1])
             self._params["coefficients"].set(", ".join(str(c) for c in coefs))
-        elif spec.path_type == "custom":
-            self._params["expr"].set(params.get("expr", "5*(1+cos(theta))"))
         elif spec.path_type == "drawn":
             self._drawn_points = [tuple(p) for p in params.get("points", [(0, 0), (2*np.pi, 0)])]
+            self._params["s_min"].set(str(params.get("s_min", 0)))
+            self._params["s_max"].set(str(params.get("s_max", 10)))
         self._on_follower_change()
         self._update_plot()
 
@@ -216,9 +220,18 @@ class DesignView(ttk.Frame):
             ttk.Entry(self.params_frame, textvariable=v, width=16).pack(fill=tk.X)
             self._params = {"coefficients": v}
         elif path_type == "drawn":
-            ttk.Label(self.params_frame, text="Click on displacement plot to add points.", wraplength=180).pack(anchor=tk.W)
+            ttk.Label(self.params_frame, text="Traveller min (s)").pack(anchor=tk.W)
+            v_min = tk.StringVar(value="0")
+            v_min.trace_add("write", lambda *a: self._update_plot())
+            ttk.Entry(self.params_frame, textvariable=v_min, width=10).pack(fill=tk.X)
+            self._params = {"s_min": v_min}
+            ttk.Label(self.params_frame, text="Traveller max (s)").pack(anchor=tk.W)
+            v_max = tk.StringVar(value="10")
+            v_max.trace_add("write", lambda *a: self._update_plot())
+            ttk.Entry(self.params_frame, textvariable=v_max, width=10).pack(fill=tk.X)
+            self._params["s_max"] = v_max
+            ttk.Label(self.params_frame, text="Drag on plot to draw profile.", wraplength=180).pack(anchor=tk.W, pady=(4, 0))
             ttk.Button(self.params_frame, text="Clear drawn path", command=self._clear_drawn).pack(fill=tk.X, pady=4)
-            self._params = {}
         else:
             ttk.Label(self.params_frame, text="Expression (use theta)").pack(anchor=tk.W)
             v = tk.StringVar(value="5*(1+cos(theta))")
@@ -234,14 +247,36 @@ class DesignView(ttk.Frame):
         self._drawn_points.clear()
         self._update_plot()
 
-    def _on_plot_click(self, event: Any) -> None:
+    def _on_plot_press(self, event: Any) -> None:
         if self.path_var.get() != "drawn" or event.inaxes != self.ax_disp:
             return
         if event.xdata is None or event.ydata is None:
             return
+        self._drawing = True
+        s_min, s_max = self._get_drawn_s_limits()
         theta_rad = np.radians(np.clip(event.xdata, 0, 360))
-        self._drawn_points.append((float(theta_rad), float(event.ydata)))
+        s_val = float(np.clip(event.ydata, s_min, s_max))
+        self._drawn_points.append((theta_rad, s_val))
         self._update_plot()
+
+    def _on_plot_motion(self, event: Any) -> None:
+        if not self._drawing or self.path_var.get() != "drawn" or event.inaxes != self.ax_disp:
+            return
+        if event.xdata is None or event.ydata is None:
+            return
+        s_min, s_max = self._get_drawn_s_limits()
+        theta_rad = np.radians(np.clip(event.xdata, 0, 360))
+        s_val = float(np.clip(event.ydata, s_min, s_max))
+        if not self._drawn_points:
+            self._drawn_points.append((theta_rad, s_val))
+        else:
+            last_theta, last_s = self._drawn_points[-1]
+            if abs(theta_rad - last_theta) > self._draw_decimate_theta or abs(s_val - last_s) > self._draw_decimate_s:
+                self._drawn_points.append((theta_rad, s_val))
+        self._update_plot()
+
+    def _on_plot_release(self, event: Any) -> None:
+        self._drawing = False
 
     def _on_follower_change(self) -> None:
         if self.follower_var.get() == "roller":
@@ -275,8 +310,8 @@ class DesignView(ttk.Frame):
                 if len(self._drawn_points) < 2:
                     return None
                 return DrawnPath(self._drawn_points.copy())
-            else:
-                return CustomExpressionPath(self._params["expr"].get())
+        except (ValueError, KeyError, ImportError):
+            return None
         except (ValueError, KeyError, ImportError):
             return None
 
@@ -300,10 +335,15 @@ class DesignView(ttk.Frame):
             coef_str = self._params["coefficients"].get()
             coefs = [float(x.strip()) for x in coef_str.split(",") if x.strip()]
             return {"coefficients": coefs or [0, 1]}
-        elif path_type == "custom":
-            return {"expr": self._params["expr"].get()}
         elif path_type == "drawn":
-            return {"points": [[p[0], p[1]] for p in self._drawn_points]}
+            out = {"points": [[p[0], p[1]] for p in self._drawn_points]}
+            if "s_min" in self._params and "s_max" in self._params:
+                try:
+                    out["s_min"] = float(self._params["s_min"].get())
+                    out["s_max"] = float(self._params["s_max"].get())
+                except ValueError:
+                    pass
+            return out
         return {}
 
     def _do_save(self) -> None:
@@ -341,6 +381,19 @@ class DesignView(ttk.Frame):
         except ValueError:
             return 0.0
 
+    def _get_drawn_s_limits(self) -> tuple[float, float]:
+        """Return (s_min, s_max) for drawn path vertical limits."""
+        if self.path_var.get() != "drawn" or "s_min" not in self._params:
+            return (0.0, 10.0)
+        try:
+            s_min = float(self._params["s_min"].get())
+            s_max = float(self._params["s_max"].get())
+            if s_max <= s_min:
+                s_max = s_min + 1.0
+            return (s_min, s_max)
+        except ValueError:
+            return (0.0, 10.0)
+
     def _update_plot(self) -> None:
         path = self._get_path()
         base_radius = self._get_base_radius()
@@ -348,13 +401,7 @@ class DesignView(ttk.Frame):
         if self.path_var.get() == "drawn" and len(self._drawn_points) < 2:
             self._path = None
             self._base_radius = base_radius
-            if self._drawn_points:
-                s_vals = [p[1] for p in self._drawn_points]
-                s_min, s_max = min(s_vals), max(s_vals)
-                s_margin = max((s_max - s_min) * 0.2, 1.0) if s_max != s_min else 2.0
-                self._disp_ylim = (s_min - s_margin, s_max + s_margin)
-            else:
-                self._disp_ylim = (0, 20)
+            self._disp_ylim = self._get_drawn_s_limits()
             self._cam_lim = (-base_radius * 2, base_radius * 2)
             self._x_profile = base_radius * np.cos(np.linspace(0, 2 * np.pi, 100))
             self._y_profile = base_radius * np.sin(np.linspace(0, 2 * np.pi, 100))
@@ -375,11 +422,14 @@ class DesignView(ttk.Frame):
         self._base_radius = base_radius
         max_r = np.max(np.sqrt(x**2 + y**2)) * 1.1
         self._cam_lim = (-max_r, max_r)
-        theta_plot = np.linspace(0, 2 * np.pi, 360)
-        s_plot = path.displacement(theta_plot)
-        s_min, s_max = np.min(s_plot), np.max(s_plot)
-        s_margin = max((s_max - s_min) * 0.1, 0.1) if s_max != s_min else 0.5
-        self._disp_ylim = (s_min - s_margin, s_max + s_margin)
+        if self.path_var.get() == "drawn":
+            self._disp_ylim = self._get_drawn_s_limits()
+        else:
+            theta_plot = np.linspace(0, 2 * np.pi, 360)
+            s_plot = path.displacement(theta_plot)
+            s_min, s_max = np.min(s_plot), np.max(s_plot)
+            s_margin = max((s_max - s_min) * 0.1, 0.1) if s_max != s_min else 0.5
+            self._disp_ylim = (s_min - s_margin, s_max + s_margin)
         self._redraw()
 
     def _redraw(self) -> None:
@@ -430,7 +480,7 @@ class DesignView(ttk.Frame):
             sd = [p[1] for p in self._drawn_points]
             self.ax_disp.plot(td, sd, "go", markersize=6)
             if len(self._drawn_points) < 2:
-                self.ax_disp.text(0.5, 0.5, "Add at least 2 points by clicking",
+                self.ax_disp.text(0.5, 0.5, "Add at least 2 points by dragging on the plot",
                     transform=self.ax_disp.transAxes, ha="center", va="center", fontsize=10)
         self.ax_disp.set_xlabel("Cam angle θ (degrees)")
         self.ax_disp.set_ylabel("Follower displacement s(θ)")
@@ -458,7 +508,7 @@ class DesignView(ttk.Frame):
             return
         self._anim_running = True
         self.play_btn.config(text="Pause")
-        interval = int(50 / self.speed_var.get())
+        interval = max(8, int(50 / self.speed_var.get()))
 
         def animate(frame: int) -> None:
             self._theta = (frame * 0.05) % (2 * np.pi)
